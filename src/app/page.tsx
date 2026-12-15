@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef, ChangeEvent, DragEvent, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useRef, ChangeEvent, DragEvent, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import Script from 'next/script';
 import InstallPWA from '../components/InstallPWA';
 
@@ -92,6 +92,7 @@ import MagnifierTool from '../components/MagnifierTool';
 import MagnifierSelectionOverlay from '../components/MagnifierSelectionOverlay';
 import { loadPaletteSelections, savePaletteSelections, presetToSelections, PaletteSelections } from '../utils/localStorageUtils';
 import { TRANSPARENT_KEY, transparentColorData } from '../utils/pixelEditingUtils';
+import { computePreviewCanvasSize } from '../utils/canvasUtils';
 
 // 1. 导入新的 DonationModal 组件
 import DonationModal from '../components/DonationModal';
@@ -318,6 +319,10 @@ export default function Home() {
   const originalCanvasRef = useRef<HTMLCanvasElement>(null);
   const pixelatedCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // 载入现成图纸（CSV 导入 / 恢复存档）时，跳过下一次像素化，避免覆盖载入的数据
+  const skipNextPixelationRef = useRef<boolean>(false);
+  // 载入现成图纸时不走像素化，需要单独设定预览画布尺寸（在预览组件绘制前生效）
+  const pendingCanvasSizeRef = useRef<{ width: number; height: number } | null>(null);
   // ++ 添加: Ref for import file input ++
   const importPaletteInputRef = useRef<HTMLInputElement>(null);
   //const longPressTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -601,6 +606,60 @@ export default function Home() {
     return canvas.toDataURL('image/png');
   };
 
+  // 载入一份现成的图纸数据（不重新像素化）
+  const applyLoadedPattern = (pattern: {
+    mappedPixelData: MappedPixel[][];
+    gridDimensions: { N: number; M: number };
+    originalImageSrc: string;
+    colorCounts?: { [key: string]: { count: number; color: string } };
+    totalBeadCount?: number;
+    initialGridColorKeys?: string[];
+  }) => {
+    const { mappedPixelData: data, gridDimensions: dims } = pattern;
+
+    let counts = pattern.colorCounts;
+    let total = pattern.totalBeadCount;
+    if (!counts || total === undefined) {
+      counts = {};
+      total = 0;
+      data.forEach(row => row.forEach(cell => {
+        if (cell && !cell.isExternal) {
+          const hexKey = cell.color.toUpperCase();
+          if (!counts![hexKey]) counts![hexKey] = { count: 0, color: cell.color };
+          counts![hexKey].count++;
+          total!++;
+        }
+      }));
+    }
+
+    skipNextPixelationRef.current = true;
+    pendingCanvasSizeRef.current = computePreviewCanvasSize(dims.N, dims.M / dims.N, window.innerWidth);
+
+    setMappedPixelData(data);
+    setGridDimensions(dims);
+    setColorCounts(counts);
+    setTotalBeadCount(total);
+    setInitialGridColorKeys(new Set(pattern.initialGridColorKeys ?? Object.keys(counts)));
+    setOriginalImageSrc(pattern.originalImageSrc);
+    setIsManualColoringMode(false);
+    setSelectedColor(null);
+    setIsEraseMode(false);
+    // 保证像素化 effect 本轮一定触发一次，从而消费掉跳过标记
+    setRemapTrigger(prev => prev + 1);
+    return counts;
+  };
+
+  // 在预览组件绘制之前设定画布尺寸（layout effect 先于子组件的 passive effect 执行）
+  useLayoutEffect(() => {
+    const size = pendingCanvasSizeRef.current;
+    const canvas = pixelatedCanvasRef.current;
+    if (size && canvas) {
+      canvas.width = size.width;
+      canvas.height = size.height;
+      pendingCanvasSizeRef.current = null;
+    }
+  }, [originalImageSrc, mappedPixelData, gridDimensions]);
+
   const processFile = (file: File) => {
     // 检查文件类型
     const fileExtension = file.name.split('.').pop()?.toLowerCase();
@@ -612,51 +671,19 @@ export default function Home() {
         .then(({ mappedPixelData, gridDimensions }) => {
           console.log(`成功导入CSV文件: ${gridDimensions.N}x${gridDimensions.M}`);
           
-          // 设置导入的数据
-          setMappedPixelData(mappedPixelData);
-          setGridDimensions(gridDimensions);
-          setOriginalImageSrc(null); // CSV导入时没有原始图片
-          
-          // 计算颜色统计
-          const colorCountsMap: { [key: string]: { count: number; color: string } } = {};
-          let totalCount = 0;
-          
-          mappedPixelData.forEach(row => {
-            row.forEach(cell => {
-              if (cell && !cell.isExternal) {
-                const colorKey = cell.color.toUpperCase();
-                if (colorCountsMap[colorKey]) {
-                  colorCountsMap[colorKey].count++;
-                } else {
-                  colorCountsMap[colorKey] = {
-                    count: 1,
-                    color: cell.color
-                  };
-                }
-                totalCount++;
-              }
-            });
+          // 直接载入 CSV 中的图纸（保留外部背景），不重新像素化；
+          // 合成图仅作为之后调整参数时重新处理的来源
+          const loadedCounts = applyLoadedPattern({
+            mappedPixelData,
+            gridDimensions,
+            originalImageSrc: generateSyntheticImageFromPixelData(mappedPixelData, gridDimensions),
           });
-          
-          setColorCounts(colorCountsMap);
-          setTotalBeadCount(totalCount);
-          setInitialGridColorKeys(new Set(Object.keys(colorCountsMap)));
-          
-          // 根据mappedPixelData生成合成的originalImageSrc
-          const syntheticImageSrc = generateSyntheticImageFromPixelData(mappedPixelData, gridDimensions);
-          
-          setOriginalImageSrc(syntheticImageSrc);
-          
-          // 重置状态
-          setIsManualColoringMode(false);
-          setSelectedColor(null);
-          setIsEraseMode(false);
-          
+
           // 设置格子数量为导入的尺寸，避免重新映射时尺寸被修改
           setGranularity(gridDimensions.N);
           setGranularityInput(gridDimensions.N.toString());
-          
-          alert(`成功导入CSV文件！图纸尺寸：${gridDimensions.N}x${gridDimensions.M}，共使用${Object.keys(colorCountsMap).length}种颜色。`);
+
+          alert(`成功导入CSV文件！图纸尺寸：${gridDimensions.N}x${gridDimensions.M}，共使用${Object.keys(loadedCounts).length}种颜色。`);
         })
         .catch(error => {
           console.error('CSV导入失败:', error);
@@ -864,28 +891,10 @@ export default function Home() {
       console.log(`Grid size: ${N}x${M}`);
 
       // 动态调整画布尺寸：当格子数量大于100时，增加画布尺寸以保持每个格子的可见性
-      const baseWidth = 500;
-      const minCellSize = 4; // 每个格子的最小尺寸（像素）
-      const recommendedCellSize = 6; // 推荐的格子尺寸（像素）
-      
-      let outputWidth = baseWidth;
-      
-      // 如果格子数量大于100，计算需要的画布宽度
+      const { width: outputWidth, height: outputHeight } = computePreviewCanvasSize(N, aspectRatio, window.innerWidth);
       if (N > 100) {
-        const requiredWidthForMinSize = N * minCellSize;
-        const requiredWidthForRecommendedSize = N * recommendedCellSize;
-        
-        // 使用推荐尺寸，但不超过屏幕宽度的90%（最大1200px）
-        const maxWidth = Math.min(1200, window.innerWidth * 0.9);
-        outputWidth = Math.min(maxWidth, Math.max(baseWidth, requiredWidthForRecommendedSize));
-        
-        // 确保不小于最小要求
-        outputWidth = Math.max(outputWidth, requiredWidthForMinSize);
-        
-        console.log(`Large grid detected (${N} columns). Adjusted canvas width from ${baseWidth} to ${outputWidth}px (cell size: ${Math.round(outputWidth / N)}px)`);
+        console.log(`Large grid detected (${N} columns). Adjusted canvas width to ${outputWidth}px (cell size: ${Math.round(outputWidth / N)}px)`);
       }
-      
-      const outputHeight = Math.round(outputWidth * aspectRatio);
       
       // 在控制台提示用户画布尺寸变化
       if (N > 100) {
@@ -1057,6 +1066,11 @@ export default function Home() {
 
   // 修改useEffect中的pixelateImage调用，加入模式参数
   useEffect(() => {
+    if (skipNextPixelationRef.current) {
+      // 刚载入了现成图纸（CSV / 存档），保留它，不重新像素化
+      skipNextPixelationRef.current = false;
+      return;
+    }
     if (originalImageSrc && activeBeadPalette.length > 0) {
        const timeoutId = setTimeout(() => {
          if (originalImageSrc && originalCanvasRef.current && pixelatedCanvasRef.current && activeBeadPalette.length > 0) {
