@@ -3,6 +3,31 @@
  */
 
 /**
+ * 计算预览画布的像素尺寸：格子数不超过 100 时宽 500；
+ * 更多时按每格约 6px 放大（不超过视口 90% 与 1200），但每格至少 4px。
+ * @param N 横向格子数
+ * @param aspectRatio 高 / 宽
+ * @param viewportWidth 当前视口宽度
+ */
+export function computePreviewCanvasSize(
+  N: number,
+  aspectRatio: number,
+  viewportWidth: number
+): { width: number; height: number } {
+  const baseWidth = 500;
+  const minCellSize = 4;
+  const recommendedCellSize = 6;
+
+  let width = baseWidth;
+  if (N > 100) {
+    const maxWidth = Math.min(1200, viewportWidth * 0.9);
+    width = Math.min(maxWidth, Math.max(baseWidth, N * recommendedCellSize));
+    width = Math.max(width, N * minCellSize);
+  }
+  return { width, height: Math.round(width * aspectRatio) };
+}
+
+/**
  * 将鼠标/触摸坐标转换为画布内的格子坐标
  * @param clientX 客户端X坐标
  * @param clientY 客户端Y坐标
